@@ -56,6 +56,14 @@ API 网关 `http://127.0.0.1:18475`。直接后端端口为 `19475`，数据库�
 5. POST `/api/runs` 携带 `{"input_id":"<新批次 ID>"}` 创建后台执行。
 6. GET `/api/runs/{id}` 直到状态为 `succeeded`，检查证据。
 7. GET `/api/runs/{id}/export` 下载 JSON。管理员可以从 `/api/audit` 查到创建、排队和完成记录。
+8. 换季封存：POST `/api/batches/{id}/seal`。重复封存幂等，封存时间不重写。
+
+### 封存与清退
+
+- 封存确认后该批次不再返回班表正文，也不能再提交演练（`POST /api/runs` 返回 409）；`GET /api/batches/{id}` 与列表仍返回 `id`、`label`、`checksum`、`sealed`、`sealed_at_ms`。
+- 封存与排队在班表行的行锁上定序：先受理的演练保留原班表跑完。已被 worker 领取后中断（进程退出、租约过期）的演练会在新事务里按原班表续跑，租约耗尽则记为失败。
+- 最后一份已受理演练进入成功或失败终态时，在同一事务里清除班表正文；封存时若没有未结演练，当场清除。
+- 演练证据 `run_evidence` 与导出件带 `input_checksum`，封存清退后仍可回读证据并核对原班表校验值。审计中新增加 `input.sealed` 与 `input.purged`。
 
 ```json
 {

@@ -2,6 +2,7 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
 from scripts.seed_demo import seed
@@ -13,9 +14,28 @@ from src.models import metadata
 from src.routes import auth, batches, runs, system
 
 
+def upgrade_schema() -> None:
+    """Apply the seal columns to a database created by an earlier build.
+
+    ``create_all`` only creates missing tables, so an existing demo volume
+    needs the payload nullability and the seal marker added explicitly.
+    """
+    if engine.dialect.name != "postgresql":
+        return
+    statements = (
+        "ALTER TABLE input_batches ADD COLUMN IF NOT EXISTS sealed_at_ms BIGINT",
+        "ALTER TABLE input_batches ALTER COLUMN payload DROP NOT NULL",
+        "CREATE INDEX IF NOT EXISTS runs_input_status ON runs (input_id, status)",
+    )
+    with engine.begin() as connection:
+        for statement in statements:
+            connection.execute(text(statement))
+
+
 @asynccontextmanager
 async def lifespan(_app):
     metadata.create_all(engine)
+    upgrade_schema()
     if SEED_DEMO:
         try:
             seed()

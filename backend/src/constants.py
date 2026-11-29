@@ -18,6 +18,8 @@ class Action(StrEnum):
     NEW_INPUT = "input.created"
     QUEUE = "run.queued"
     COMPLETE = "run.finished"
+    SEAL = "input.sealed"
+    PURGE = "input.purged"
 
 
 WRITERS = frozenset({Role.ADMIN, Role.OPERATOR})

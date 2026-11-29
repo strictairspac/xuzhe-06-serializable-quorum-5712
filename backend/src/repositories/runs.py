@@ -1,24 +1,29 @@
+from uuid import uuid4
+
 from sqlalchemy import and_, or_, select
 
 from src.constants import Action, LEASE_MS, MAX_ATTEMPTS, Status
 from src.database import engine
-from src.encoding import checksum, new_id, now_ms
+from src.encoding import checksum, now_ms
 from src.models import inputs, results, runs
 from src.repositories.audit import record
+from src.repositories.batches import register_run, settle
 
 
 public = [column for column in runs.c if column.name not in {"claim", "lease_at_ms"}]
 
 
 def enqueue(batch_id: str, actor: str):
-    row = {
-        "id": new_id(), "input_id": batch_id, "actor": actor,
-        "status": Status.QUEUED, "attempts": 0, "created_at_ms": now_ms(),
-    }
     with engine.begin() as connection:
-        connection.execute(runs.insert().values(**row))
-        record(connection, actor, Action.QUEUE, row["id"])
-    return row
+        return register_run(connection, batch_id, actor)
+
+
+def _fail(connection, row, now: int, message: str) -> None:
+    connection.execute(runs.update().where(runs.c.id == row["id"]).values(
+        status=Status.FAILED, finished_at_ms=now, claim=None, lease_at_ms=None, error=message,
+    ))
+    record(connection, row["actor"], Action.COMPLETE, row["id"])
+    settle(connection, row["input_id"], row["actor"])
 
 
 def claim_next():
@@ -33,17 +38,21 @@ def claim_next():
         if row is None:
             return None
         if row["attempts"] >= MAX_ATTEMPTS:
-            connection.execute(runs.update().where(runs.c.id == row["id"]).values(
-                status=Status.FAILED, finished_at_ms=now, claim=None, lease_at_ms=None,
-                error="Execution lease expired repeatedly",
-            ))
-            record(connection, row["actor"], Action.COMPLETE, row["id"])
+            _fail(connection, row, now, "Execution lease expired repeatedly")
             return None
-        claim = new_id()
+        payload = connection.execute(
+            select(inputs.c.payload).where(inputs.c.id == row["input_id"])
+        ).scalar_one_or_none()
+        if payload is None:
+            # A sealed batch keeps its roster until every accepted run has
+            # finished, so a missing payload means this run cannot be replayed.
+            _fail(connection, row, now, "Input roster is no longer available")
+            return None
+        claim = str(uuid4())
         connection.execute(runs.update().where(runs.c.id == row["id"]).values(
-            status=Status.RUNNING, attempts=row["attempts"] + 1, claim=claim, lease_at_ms=now + LEASE_MS,
+            status=Status.RUNNING, attempts=row["attempts"] + 1, claim=claim,
+            lease_at_ms=now + LEASE_MS,
         ))
-        payload = connection.execute(select(inputs.c.payload).where(inputs.c.id == row["input_id"])).scalar_one()
         return row["id"], claim, row["actor"], payload
 
 
@@ -62,12 +71,20 @@ def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bo
                 run_id=run_id, checksum=checksum(evidence), evidence=evidence,
             ))
         record(connection, actor, Action.COMPLETE, run_id)
+        input_id = connection.execute(
+            select(runs.c.input_id).where(runs.c.id == run_id)
+        ).scalar_one()
+        settle(connection, input_id, actor)
         return True
 
 
 def get_run(run_id: str):
-    query = select(*public, results.c.evidence, results.c.checksum).select_from(
-        runs.outerjoin(results, runs.c.id == results.c.run_id)
+    query = select(
+        *public, results.c.evidence, results.c.checksum,
+        inputs.c.checksum.label("input_checksum"), inputs.c.sealed_at_ms.label("input_sealed_at_ms"),
+    ).select_from(
+        runs.join(inputs, runs.c.input_id == inputs.c.id)
+        .outerjoin(results, runs.c.id == results.c.run_id)
     ).where(runs.c.id == run_id)
     with engine.connect() as connection:
         row = connection.execute(query).mappings().first()
